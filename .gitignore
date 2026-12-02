@@ -8,3 +8,8 @@ __pycache__/
 .ruff_cache/
 out/
 .venv/
+
+# generated review artifacts
+.streamlit-*.log
+t6.patch
+docs/revamp/shots*/

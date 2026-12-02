@@ -1,4 +1,12 @@
-"""Stateful composition of the real Phase-1 demo and simulated response flow."""
+"""RETIRED reference orchestrator for the Phase-1 demo.
+
+Superseded by :class:`asteria_pipeline.AsteriaRun`, the only orchestrator the
+console runs.  This class is kept because its tests pin the shared reasoning
+contract (approval binding, apply-then-verify, decline-applies-nothing), and
+because ``student2_demo_response_smoke.py`` is still a useful engine-only
+smoke test.  Do not wire it into a UI and do not copy its stage sequencing;
+see ``docs/revamp/ARCHITECTURE.md`` for the mapping between the two.
+"""
 
 from __future__ import annotations
 
