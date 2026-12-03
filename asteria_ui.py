@@ -28,8 +28,29 @@ html, body, [data-testid="stAppViewContainer"], .stApp{
   background-color:#04090A;
   color: var(--text);
 }
-header[data-testid="stHeader"], #MainMenu, footer{ display:none; }
-.block-container{ padding:1.35rem 2.1rem 3rem; max-width:100%; }
+/* The header holds the only control that reopens a collapsed sidebar, so it
+   stays visible (transparent, no menu) instead of being removed from the page. */
+header[data-testid="stHeader"]{
+  display:flex; background:transparent; border:none; box-shadow:none;
+  height:3rem; min-height:3rem; padding:0;
+}
+header[data-testid="stHeader"] [data-testid="stToolbar"]{
+  height:3rem; min-height:3rem; padding:0; background:transparent;
+}
+header[data-testid="stHeader"] [data-testid="stExpandSidebarButton"]{
+  display:inline-flex; align-items:center; justify-content:center;
+  width:34px; height:34px; margin:6px 0 0 10px; padding:0; border-radius:8px;
+  border:1px solid var(--line2); background:rgba(8,18,19,.92);
+  box-shadow:0 6px 18px rgba(0,0,0,.35);
+}
+header[data-testid="stHeader"] [data-testid="stExpandSidebarButton"]:hover{
+  border-color:var(--teal-dim); background:rgba(14,34,32,.95);
+}
+header[data-testid="stHeader"] [data-testid="stExpandSidebarButton"] span{
+  color:var(--teal) !important; font-size:18px;
+}
+#MainMenu, [data-testid="stMainMenu"], [data-testid="stAppDeployButton"], footer{ display:none; }
+.block-container{ padding:3.35rem 2.1rem 3rem; max-width:100%; }
 
 /* ---------------- sidebar ---------------- */
 [data-testid="stSidebar"]{
