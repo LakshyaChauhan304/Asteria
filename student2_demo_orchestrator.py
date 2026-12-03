@@ -1,4 +1,12 @@
-"""Stateful composition of the real Phase-1 demo and simulated response flow."""
+"""RETIRED reference orchestrator for the Phase-1 demo.
+
+Superseded by :class:`asteria_pipeline.AsteriaRun`, the only orchestrator the
+console runs.  This class is kept because its tests pin the shared reasoning
+contract (approval binding, apply-then-verify, decline-applies-nothing), and
+because ``student2_demo_response_smoke.py`` is still a useful engine-only
+smoke test.  Do not wire it into a UI and do not copy its stage sequencing;
+see ``docs/revamp/ARCHITECTURE.md`` for the mapping between the two.
+"""
 
 from __future__ import annotations
 
@@ -8,15 +16,32 @@ from datetime import datetime, timezone
 from enum import StrEnum
 from pathlib import Path
 
-from investigator import Investigator, READ_ONLY_INVESTIGATION_TOOL, TrustedObservationContext
+from investigator import (
+    READ_ONLY_INVESTIGATION_TOOL,
+    Investigator,
+    TrustedObservationContext,
+)
 from security_layer import CapabilityAction, CapabilityPolicy, CapabilityRule
 from student2_blue_agent import BlueAgent, DefensiveRecommendation
-from student2_demo_data import DemoDataBundle, initialize_baseline_engine, load_demo_data
-from student2_demo_environment import ApprovalDecision, ApprovalEvent, DemoEnvironment, RemediationAuditEvent
+from student2_demo_data import (
+    DemoDataBundle,
+    initialize_baseline_engine,
+    load_demo_data,
+)
+from student2_demo_environment import (
+    ApprovalDecision,
+    ApprovalEvent,
+    DemoEnvironment,
+    RemediationAuditEvent,
+)
 from student2_demo_verifier import DemoVerifier, VerificationResult, VerificationStatus
 from student2_detection_facade import Student2DetectionFacade
-from student2_detection_to_investigator import DetectionInvestigationResult, Student2DetectionToInvestigator
-from student2_red_agent import RedAgent, RedAgentFinding
+from student2_detection_to_investigator import (
+    DetectionInvestigationResult,
+    Student2DetectionToInvestigator,
+)
+from student2_red_agent import RedAgent, RedAgentFinding, graph_exposure, scenario_definition
+from student2_scenario_selector import ScenarioSuggestion, suggest_scenario
 from student2_xgboost_runtime import XGBoostRuntime
 
 
@@ -55,15 +80,23 @@ class DemoOrchestrator:
         self.approval: ApprovalEvent | None = None
         self.audit: RemediationAuditEvent | None = None
         self.verification: VerificationResult | None = None
+        self.suggestion: ScenarioSuggestion | None = None
+        self.decision_history: list[ApprovalEvent] = []
 
-    def initialize(self, *, training_rows: int = 20_000, event_count: int = 20) -> None:
+    def initialize(
+        self, *, training_rows: int = 20_000, event_count: int = 20, resource_loader=None
+    ) -> None:
         self._require(WorkflowState.CREATED)
-        self._bundle = load_demo_data(repository_root=self.repository_root, training_rows=training_rows, event_count=event_count)
-        baseline = initialize_baseline_engine(self._bundle)
-        runtime = XGBoostRuntime.load(repository_root=self.repository_root)
-        contexts = tuple(TrustedObservationContext("demo-investigator", "demo-security-service", f"events/{event_id}") for event_id in self._bundle.event_ids)
+        if resource_loader is None:
+            bundle = load_demo_data(repository_root=self.repository_root, training_rows=training_rows, event_count=event_count)
+            baseline = initialize_baseline_engine(bundle)
+            runtime = XGBoostRuntime.load(repository_root=self.repository_root)
+        else:
+            bundle, baseline, runtime = resource_loader(self.repository_root, training_rows, event_count)
+        contexts = tuple(TrustedObservationContext("demo-investigator", "demo-security-service", f"events/{event_id}") for event_id in bundle.event_ids)
         rules = tuple(CapabilityRule(context.agent_id, context.identity, READ_ONLY_INVESTIGATION_TOOL, CapabilityAction.READ, context.resource) for context in contexts)
         self._adapter = Student2DetectionToInvestigator(Student2DetectionFacade(baseline.engine, runtime), Investigator(CapabilityPolicy(rules)))
+        self._bundle = bundle
         self.state = WorkflowState.MODELS_READY
 
     def run_detection(self) -> tuple[DetectionInvestigationResult, ...]:
@@ -86,6 +119,18 @@ class DemoOrchestrator:
         self.state = WorkflowState.INVESTIGATED
         return selected
 
+    def open_case(self, event_id: str) -> DemoOrchestrator:
+        """Open one event in an independent demo environment."""
+        self._require(WorkflowState.DETECTED)
+        case = DemoOrchestrator(self.repository_root)
+        case._bundle = self._bundle
+        case._results = self._results
+        case.state = WorkflowState.DETECTED
+        case.start_investigation(event_id)
+        flow = next((row for row in case._bundle.telemetry_rows if row["event_id"] == event_id), None) if case._bundle else None
+        case.suggestion = suggest_scenario(flow) if flow else None
+        return case
+
     def run_red_simulation(self, scenario_id: str) -> RedAgentFinding:
         self._require(WorkflowState.INVESTIGATED)
         assert self.selected is not None
@@ -104,26 +149,31 @@ class DemoOrchestrator:
         self.state = WorkflowState.BLUE_RECOMMENDED
         return self.recommendations
 
-    def approve_recommendation(self, operator_identity: str, recommendation_id: str | None = None) -> ApprovalEvent:
-        self._require(WorkflowState.BLUE_RECOMMENDED)
-        recommendation = self._recommendation(recommendation_id)
-        self.approval = ApprovalEvent(
-            f"approval:{recommendation.recommendation_id}", recommendation.recommendation_id,
-            recommendation.investigation_id, operator_identity, ApprovalDecision.APPROVED,
-            datetime.now(timezone.utc).isoformat(),
-        )
-        self.state = WorkflowState.AWAITING_APPROVAL
-        return self.approval
+    def record_decision(
+        self, operator_identity: str, decision: ApprovalDecision, note: str = "",
+        recommendation_id: str | None = None,
+    ) -> ApprovalEvent:
+        """Record an operator decision. Only an approval can lead to remediation."""
 
-    def decline_recommendation(self, operator_identity: str, recommendation_id: str | None = None) -> ApprovalEvent:
         self._require(WorkflowState.BLUE_RECOMMENDED)
         recommendation = self._recommendation(recommendation_id)
-        self.approval = ApprovalEvent(
-            f"approval:{recommendation.recommendation_id}", recommendation.recommendation_id,
-            recommendation.investigation_id, operator_identity, ApprovalDecision.DECLINED,
-            datetime.now(timezone.utc).isoformat(),
+        event = ApprovalEvent(
+            f"approval:{recommendation.recommendation_id}:{len(self.decision_history) + 1}",
+            recommendation.recommendation_id, recommendation.investigation_id,
+            operator_identity, decision, datetime.now(timezone.utc).isoformat(), note=note,
         )
-        return self.approval
+        self.decision_history.append(event)
+        if decision in (ApprovalDecision.APPROVED, ApprovalDecision.DECLINED):
+            self.approval = event
+        if decision is ApprovalDecision.APPROVED:
+            self.state = WorkflowState.AWAITING_APPROVAL
+        return event
+
+    def approve_recommendation(self, operator_identity: str, recommendation_id: str | None = None, note: str = "") -> ApprovalEvent:
+        return self.record_decision(operator_identity, ApprovalDecision.APPROVED, note, recommendation_id)
+
+    def decline_recommendation(self, operator_identity: str, recommendation_id: str | None = None, note: str = "") -> ApprovalEvent:
+        return self.record_decision(operator_identity, ApprovalDecision.DECLINED, note, recommendation_id)
 
     def apply_simulated_remediation(self) -> RemediationAuditEvent:
         self._require(WorkflowState.AWAITING_APPROVAL)
@@ -149,7 +199,12 @@ class DemoOrchestrator:
         cases = [
             {
                 "event_id": str(item.detection.event_id),
-                "xgboost_probability": round(item.detection.xgboost_probability, 6),
+                "logistic_prediction": item.detection.logistic_prediction,
+                "logistic_probability": item.detection.logistic_score,
+                "isolation_prediction": item.detection.anomaly_prediction,
+                "isolation_score": item.detection.anomaly_score,
+                "xgboost_prediction": item.detection.xgboost_prediction,
+                "xgboost_probability": item.detection.xgboost_probability,
                 "signal_count": sum(
                     value == 1
                     for value in (
@@ -161,7 +216,17 @@ class DemoOrchestrator:
             }
             for item in self._results
         ]
-        report = {"workflow_state": self.state.value, "incident_status": self.incident_status.value, "environment": {"environment_id": self.environment.environment_id, "initial_state": self.environment.initial_state, "current_state": self.environment.current_state, "audit_history": [item.to_dict() for item in self.environment.audit_history]}, "telemetry": [] if self._bundle is None else list(self._bundle.telemetry_rows), "detection_cases": cases, "selected_event_id": None if self.selected is None else self.selected.detection.event_id, "investigation": None if self.selected is None else self.selected.investigation.to_dict(), "red_finding": None if self.finding is None else self.finding.to_dict(), "recommendations": [item.to_dict() for item in self.recommendations], "approval": None if self.approval is None else self.approval.to_dict(), "remediation_audit": None if self.audit is None else self.audit.to_dict(), "verification": None if self.verification is None else self.verification.to_dict()}
+        graph = {}
+        if self.finding is not None:
+            scenario = scenario_definition(self.finding.scenario_id)
+            graph = {
+                "nodes": [asdict(node) for node in scenario.graph.nodes],
+                "edges": [asdict(edge) for edge in scenario.graph.edges],
+                "candidate_path": self.finding.to_dict()["candidate_path"],
+                "control_id": scenario.control_id,
+            }
+        exposure = {} if self.finding is None else graph_exposure(scenario_definition(self.finding.scenario_id).graph, self.environment.current_state)
+        report = {"workflow_state": self.state.value, "incident_status": self.incident_status.value, "environment": {"environment_id": self.environment.environment_id, "initial_state": self.environment.initial_state, "current_state": self.environment.current_state, "audit_history": [item.to_dict() for item in self.environment.audit_history]}, "telemetry": [] if self._bundle is None else list(self._bundle.telemetry_rows), "detection_cases": cases, "selected_event_id": None if self.selected is None else self.selected.detection.event_id, "investigation": None if self.selected is None else self.selected.investigation.to_dict(), "red_finding": None if self.finding is None else self.finding.to_dict(), "attack_graph": graph, "recommendations": [item.to_dict() for item in self.recommendations], "approval": None if self.approval is None else self.approval.to_dict(), "remediation_audit": None if self.audit is None else self.audit.to_dict(), "verification": None if self.verification is None else self.verification.to_dict(), "decision_history": [item.to_dict() for item in self.decision_history], "scenario_suggestion": None if self.suggestion is None else self.suggestion.to_dict(), "graph_exposure": exposure}
         json.dumps(report)
         return report
 
